@@ -26,7 +26,6 @@ Se utiliza un modelo de un cuarto de vehículo con dos grados de libertad. Se co
 
 - MATLAB con **Control System Toolbox** y **Robust Control Toolbox**.
 - Una versión compatible con `hinfsyn`, `hinfnorm`, `ss`, `lsim`, `ode15s`, `tiledlayout` y `exportgraphics`.
-- No se requiere Simulink ni hardware experimental para ejecutar los programas incluidos.
 
 ## Programas y orden de ejecución
 
