@@ -1,0 +1,560 @@
+function generar_simulink_proyecto(modo)
+% GENERAR_SIMULINK_PROYECTO  Implementacion complementaria de los modelos 01-12.
+% Guardar este archivo en MATLAB/ del repositorio y ejecutar:
+%   generar_simulink_proyecto             % tres modelos y graficas nominales
+%   generar_simulink_proyecto('completo') % incluye barridos y robustez
+%   generar_simulink_proyecto('modelos')  % solo construccion de los .slx
+% Requiere MATLAB, Simulink, Control System Toolbox y Robust Control Toolbox.
+% Los controladores se cargan de los MAT originales: no se resintetizan.
+% Las salidas temporales proceden de sim(), no de los MAT de resultados.
+% Los MAT de resultados sirven para referencias y para recuperar candidatos.
+% Implementacion complementaria asistida por IA. Validar en MATLAB/Simulink.
+% Los barridos completos reutilizan los controladores y la clasificacion
+% historica; no constituyen una nueva sintesis ni una nueva prueba formal
+% de admisibilidad. Las curvas se recalculan; el estilo puede diferir.
+% Recomendado: MATLAB R2021a o posterior con los toolboxes indicados.
+
+if nargin==0, modo='nominal'; end
+modo=validatestring(modo,{'nominal','completo','modelos'});
+base=fileparts(mfilename('fullpath'));
+if ~isfile(fullfile(base,'modelo_inove.mat'))
+    base=fullfile(base,'MATLAB');
+end
+assert(isfile(fullfile(base,'modelo_inove.mat')), ...
+    'Coloque este archivo en MATLAB/ del repositorio, junto a los MAT.');
+assert(license('test','Simulink'),'Se necesita una licencia de Simulink.');
+load_system('simulink');
+I=load(fullfile(base,'modelo_inove.mat'));
+KI=load(fullfile(base,'controlador_hinf.mat'));
+L=load(fullfile(base,'resultados_simulacion_lineal.mat'));
+E=load(fullfile(base,'resultados_validacion_er.mat'));
+R=load(fullfile(base,'resultados_ajuste_ponderaciones.mat'));
+V=load(fullfile(base,'verificacion_caso4.mat'));
+S=load(fullfile(base,'modelo_sae.mat'));
+KS=load(fullfile(base,'controlador_hinf_sae.mat'));
+AW=load(fullfile(base,'resultados_simulacion_sae_aw.mat'));
+assert(V.admisible,'El MAT del caso 4 no es el verificado.');
+PI=planta(I,'ER'); PS=planta(S,'SAE');
+PS.cmin=AW.cmin; PS.cmax=AW.cmax;
+PI.tolF=R.C.tolF;
+C0=control(KI,KI.W,KI.w_ref,[]);
+C4=control(V.P,V.P.W,KI.w_ref,[]);
+CS=control(KS,KS.W,KS.wref,AW.Law);
+% Verificar que las ecuaciones explicitas reproducen las matrices originales.
+validar_matrices(PI,C0,I,KI); validar_matrices(PI,C4,I,V.P);
+validar_matrices(PS,CS,S,KS);
+assert(norm(CS.Ak-CS.Law*CS.Ck-AW.Aaw,inf)<1e-9*max(1,norm(AW.Aaw,inf)), ...
+    'La compensacion AW no coincide con el MAT original.');
+assert(all(real(eig(CS.Ak-CS.Law*CS.Ck))<0),'Anti-windup interno no estable.');
+fi=L.frecuencias(:); fs=AW.frecuencias(:);
+ni='Hinf_INOVE_inicial'; nc='Hinf_INOVE_caso4'; ns='Hinf_Formula_SAE_AW';
+out=fullfile(base,'Simulink_generado'); figs=fullfile(out,'Figuras');
+if ~isfolder(out), mkdir(out); end
+if ~isfolder(figs), mkdir(figs); end
+fprintf('\nGenerando modelos en %s\n',out);
+construir(ni,PI,C0,'ER',L.Ar,2,L.Tf,L.dt,'rk4',out);
+construir(nc,PI,C4,'ER',L.Ar,2,L.Tf,L.dt/2,'er_ref',out);
+construir(ns,PS,CS,'SAE',AW.Ar,6,AW.Tf,AW.dt2,'sae_ref',out);
+if strcmp(modo,'modelos')
+    open_system(ni); open_system(nc); open_system(ns); return
+end
+
+%% Ensayos nominales: las tres ramas se integran dentro de Simulink.
+[A0,D0,T0]=barrido(ni,PI,C0,fi,L.Ar,L.Tf,L.dt,'rk4',2);
+[A4,D4,T4]=barrido(nc,PI,C4,fi,L.Ar,L.Tf,L.dt/2,'er_ref',2);
+[AS,DS,TS]=barrido(ns,PS,CS,fs,AW.Ar,AW.Tf,AW.dt2,'sae_ref',6);
+% Columnas de A: pasiva, ideal, semiactiva. Comparacion contra los MAT.
+% La columna de la tabla lineal puede variar entre versiones del proyecto.
+% Se usa la tabla ER, que contiene las tres aceleraciones de la misma prueba.
+ref0=[E.Resultados_ER.RMS_pasiva E.Resultados_ER.RMS_ideal E.Resultados_ER.RMS_ER];
+ref4=V.Resultados.RMS_Refinado;
+refS=AW.rmsA;
+reportar(fi,A0,ref0,'INOVE_inicial',out);
+reportar(fi,A4(:,3),ref4,'INOVE_caso4_ER',out);
+reportar(fs,AS,refS,'SAE_AW',out);
+writetable(D0,fullfile(out,'metricas_INOVE_inicial.csv'));
+writetable(D4,fullfile(out,'metricas_INOVE_caso4.csv'));
+writetable(DS,fullfile(out,'metricas_SAE_AW.csv'));
+save(fullfile(out,'resultados_simulink_nominal.mat'), ...
+    'fi','fs','A0','A4','AS','D0','D4','DS','T0','T4','TS');
+
+%% Graficas temporales y RMS (datos nuevos de Simulink)
+graf_er(T0,figs,'validacion_er_2Hz.png');
+graf_er(T4,figs,'validacion_er_caso4_2Hz.png');
+graf_lineal(T0,PI,figs);
+graf_sae(TS,PS,figs);
+barras(fi,A0(:,1:2),{'Pasiva','H infinito ideal'},'Comparacion lineal INOVE',figs,'comparacion_rms_inove.png');
+barras(fi,A0,{'Pasiva','H infinito ideal','H infinito + ER'},'Comparacion de los tres sistemas',figs,'comparacion_tres_sistemas.png');
+barras(fi,[A0(:,1) A0(:,3) A4(:,3)],{'Pasiva','ER inicial','ER caso 4'},'Comparacion del ajuste semiactivo',figs,'comparacion_ajuste_er.png');
+barras(fs,AS,{'Pasiva','H infinito ideal','H infinito + AW'},'Comparacion RMS Formula SAE',figs,'comparacion_rms_sae.png');
+
+%% Graficas frecuenciales y polos: analisis LTI, no simulacion temporal.
+frecuencia(PI,C0,figs,'comparacion_norma_hinf.png');
+frecuencia(PS,CS,figs,'comparacion_hinf_sae.png');
+[Ap,~,~]=matrices(PI,C0);
+[~,Acl,~]=matrices(PI,C0);
+polos(eig(Ap),figs,'polos_nominal_inove.png','Polos nominales INOVE');
+polos(eig(Acl),figs,'polos_lazo_cerrado.png','Polos del lazo ideal INOVE');
+
+%% Barridos exploratorios y mapas (opcional; muchas integraciones).
+if strcmp(modo,'completo')
+    RA=load(fullfile(base,'resultados_ajuste_sae.mat'));
+    ajuste_inove(ni,PI,C0,R,fi,L,A0,figs,out);
+    ajuste_sae(ns,PS,CS,RA,fs,AW,AS,figs,out);
+    robustez(nc,PI,C4,fi,L.Ar,L.Tf,L.dt/2,'er_ref',figs,out,'INOVE');
+    robustez(ns,PS,CS,fs,AW.Ar,AW.Tf,AW.dt2,'sae_ref',figs,out,'SAE');
+end
+fprintf('\nArchivos SLX, figuras y comparaciones guardados en:\n%s\n',out);
+open_system(ni); open_system(nc); open_system(ns);
+end
+
+%% ===================== PARAMETROS =====================
+function p=planta(M,tipo)
+p.ms=M.ms; p.mus=M.mus; p.kt=M.kt; p.Fz0=M.Fz0;
+p.g=M.Fz0/(M.ms+M.mus);
+if strcmp(tipo,'ER')
+    p.k=M.ke; p.c=M.c0; p.fc=M.fc; p.k1=M.k1; p.c1=M.c1;
+    p.tau=M.tau; p.tolF=1e-6;
+else
+    p.k=M.kw; p.c=M.cw; p.cmin=min(M.ccomp,M.cext)/M.MR^2;
+    p.cmax=max(M.ccomp,M.cext)/M.MR^2;
+end
+end
+function c=control(K,W,wref,Law)
+c.Ak=full(K.Ak); c.Bk=full(K.Bk); c.Ck=full(K.Ck); c.Dk=full(K.Dk);
+c.W=full(W); c.wref=wref;
+if isempty(Law), Law=zeros(size(c.Ak,1),1); end
+c.Law=full(Law); c.n=size(c.Ak,1);
+end
+
+%% ===================== CONSTRUCCION SLX =====================
+function validar_matrices(p,c,M,K)
+[A,Ac,~]=matrices(p,c);
+assert(norm(A-M.Ap,inf)<1e-10*max(1,norm(M.Ap,inf)), 'Planta distinta del modelo original.');
+assert(norm(Ac-K.Acl,inf)<1e-10*max(1,norm(K.Acl,inf)), 'Lazo ideal distinto del original.');
+end
+
+function construir(m,p,c,tipo,Ar,f,Tf,dt,solver,out)
+file=fullfile(out,[m '.slx']);
+if bdIsLoaded(m)
+    assert(strcmp(get_param(m,'Dirty'),'off'), ...
+        'Guarde o cierre el modelo abierto %s antes de regenerarlo.',m);
+    close_system(m,0);
+end
+% Solo se reemplazan modelos generados en la carpeta de salida.
+if isfile(file), delete(file); end
+new_system(m);
+ws=get_param(m,'ModelWorkspace');
+assignin(ws,'P',p); assignin(ws,'Kctrl',c);
+assignin(ws,'Ar',Ar); assignin(ws,'f',f); assignin(ws,'Tf',Tf); assignin(ws,'dt',dt);
+set_param(m,'StartTime','0','StopTime',num2str(Tf,17),'SaveOutput','on', ...
+    'OutputSaveName','yout','SaveFormat','Dataset','SaveTime','on', ...
+    'TimeSaveName','tout','ReturnWorkspaceOutputs','on', ...
+    'SignalLogging','off');
+pars=solucion(solver,dt,f,Tf);
+set_param(m,pars{:});
+% Perturbacion normalizada: d = Ar*2*pi*f*cos(2*pi*f*t)/wref.
+b(m,'simulink/Sources/Sine Wave','Carretera_d',[35 240 110 280], ...
+    'Amplitude','Ar*2*pi*f/Kctrl.wref','Frequency','2*pi*f', ...
+    'Phase','pi/2','SampleTime','0');
+g(m,'wref',[155 240 235 280],'Kctrl.wref');
+l(m,'Carretera_d/1','wref/1','d');
+% Tres ramas fisicas independientes, misma entrada de carretera.
+sub(m,'Pasiva',[320 65 535 145]); rama([m '/Pasiva'],'pasiva',tipo);
+sub(m,'Hinf_ideal',[320 205 535 295]); rama([m '/Hinf_ideal'],'ideal',tipo);
+sub(m,'Hinf_semiactivo',[320 370 535 460]); rama([m '/Hinf_semiactivo'],'sa',tipo);
+for name={'Pasiva','Hinf_ideal','Hinf_semiactivo'}
+    l(m,'wref/1',[name{1} '/1']);
+end
+% Puertos de registro: q = [as, zdef, deltaFz, fuerza adicional aplicada].
+ports={'q_pasiva','q_ideal','q_semiactiva','traza_ideal','traza_semiactiva'};
+src={'Pasiva/1','Hinf_ideal/1','Hinf_semiactivo/1','Hinf_ideal/2','Hinf_semiactivo/2'};
+for j=1:5
+    po(m,ports{j},j,[1040 40+75*j 1070 54+75*j]); l(m,src{j},[ports{j} '/1']);
+end
+% Las salidas ponderadas se muestran explicitamente, sin realimentarlas.
+gm(m,'W_pasiva',[625 65 735 100],'Kctrl.W');
+gm(m,'W_ideal',[625 205 735 240],'Kctrl.W');
+l(m,'Pasiva/1','W_pasiva/1'); l(m,'Hinf_ideal/1','W_ideal/1');
+po(m,'z_pasiva',6,[1040 35 1070 49]); po(m,'z_ideal',7,[1040 65 1070 79]);
+l(m,'W_pasiva/1','z_pasiva/1'); l(m,'W_ideal/1','z_ideal/1');
+sub(m,'Scopes_y_mediciones',[700 510 940 655]); instrumentos([m '/Scopes_y_mediciones']);
+for j=1:3, l(m,src{j},sprintf('Scopes_y_mediciones/%d',j)); end
+l(m,'Hinf_semiactivo/2','Scopes_y_mediciones/4');
+try, set_param(m,'ZoomFactor','FitSystem'); catch, end
+save_system(m,file);
+% Compilacion de dimensiones, puertos y bucles antes de los barridos.
+set_param(m,'SimulationCommand','update');
+save_system(m,file);
+fprintf('  Modelo creado: %s.slx\n',m);
+open_system(m);
+end
+
+function rama(s,modo,tipo)
+pi_(s,'w_carretera',1,[25 110 55 124]);
+sub(s,'Planta_quarter_car',[260 90 450 200]); mecanica([s '/Planta_quarter_car']);
+l(s,'w_carretera/1','Planta_quarter_car/1','w');
+po(s,'q_fisica',1,[760 110 790 124]); l(s,'Planta_quarter_car/1','q_fisica/1','q');
+if strcmp(modo,'pasiva')
+    ct(s,'Sin_fuerza_control',[125 165 165 195],'0');
+    l(s,'Sin_fuerza_control/1','Planta_quarter_car/2');
+    term(s,'Medicion_no_usada',[520 165 540 185]); l(s,'Planta_quarter_car/2','Medicion_no_usada/1'); return
+end
+% Realimentacion de y por un bloque visible de controlador dinamico.
+sub(s,'Controlador_Hinf',[260 310 450 395]);
+esAW=strcmp(modo,'sa') && strcmp(tipo,'SAE');
+controlador([s '/Controlador_Hinf'],esAW);
+l(s,'Planta_quarter_car/2','Controlador_Hinf/1','y');
+po(s,'Trazas',2,[760 345 790 359]);
+if strcmp(modo,'ideal')
+    l(s,'Controlador_Hinf/1','Planta_quarter_car/2','v');
+    mux(s,'v_y',[610 320 615 390],2);
+    l(s,'Controlador_Hinf/1','v_y/1'); l(s,'Planta_quarter_car/2','v_y/2');
+    l(s,'v_y/1','Trazas/1');
+else
+    if strcmp(tipo,'ER'), an='Actuador_ER_PWM'; else, an='Actuador_viscoso_variable'; end
+    sub(s,an,[520 260 690 365]); actuador([s '/' an],tipo);
+    l(s,'Controlador_Hinf/1',[an '/1'],'v_solicitada');
+    l(s,'Planta_quarter_car/2',[an '/2'],'y');
+    l(s,[an '/1'],'Planta_quarter_car/2','v_aplicada');
+    l(s,[an '/2'],'Trazas/1','fuerza_PWM_limites');
+    if esAW
+        sm(s,'Error_antiwindup',[540 430 570 465],'+-');
+        l(s,[an '/1'],'Error_antiwindup/1'); l(s,'Controlador_Hinf/1','Error_antiwindup/2');
+        l(s,'Error_antiwindup/1','Controlador_Hinf/2','vreal-v');
+    end
+end
+end
+
+function mecanica(s)
+% x1=zs-zus, x2=velocidad suspendida, x3=zus-zr, x4=velocidad no suspendida.
+% Cada estado se obtiene con su integrador. Las fuerzas se visualizan por separado.
+pi_(s,'w',1,[30 35 60 49]); tag(s,'w/1','w',[95 30 155 55]);
+pi_(s,'v_adicional',2,[30 90 60 104]); tag(s,'v_adicional/1','v',[95 85 155 110]);
+% F_s=k*x1; F_c=c*(x2-x4); F_t=kt*x3.
+fr(s,'x1_a_resorte','x1',[30 155 100 180]); g(s,'Resorte_k',[150 150 245 185],'P.k'); l(s,'x1_a_resorte/1','Resorte_k/1'); tag(s,'Resorte_k/1','Fs',[290 155 355 180]);
+fr(s,'x2_rel','x2',[30 225 100 250]); fr(s,'x4_rel','x4',[30 270 100 295]); sm(s,'Vel_relativa',[150 230 185 285],'+-'); l(s,'x2_rel/1','Vel_relativa/1'); l(s,'x4_rel/1','Vel_relativa/2');
+tag(s,'Vel_relativa/1','velrel',[290 220 355 245]); g(s,'Amortiguamiento_c',[225 265 320 300],'P.c'); l(s,'Vel_relativa/1','Amortiguamiento_c/1'); tag(s,'Amortiguamiento_c/1','Fc',[370 270 435 295]);
+fr(s,'x3_a_neumatico','x3',[30 335 100 360]); g(s,'Rigidez_neumatico',[150 330 245 365],'P.kt'); l(s,'x3_a_neumatico/1','Rigidez_neumatico/1'); tag(s,'Rigidez_neumatico/1','Ft',[290 335 355 360]);
+% Fuerza interna y ecuaciones de Newton de ambas masas.
+fr(s,'Fs_in','Fs',[30 410 100 435]); fr(s,'Fc_in','Fc',[30 450 100 475]); fr(s,'v_in','v',[30 490 100 515]);
+sm(s,'Fuerza_suspension',[150 410 190 515],'+++'); l(s,'Fs_in/1','Fuerza_suspension/1'); l(s,'Fc_in/1','Fuerza_suspension/2'); l(s,'v_in/1','Fuerza_suspension/3');
+g(s,'Masa_suspendida',[240 415 355 450],'-1/P.ms'); l(s,'Fuerza_suspension/1','Masa_suspendida/1'); tag(s,'Masa_suspendida/1','as',[400 420 470 445]);
+fr(s,'Ft_in','Ft',[240 510 310 535]); sm(s,'Fuerza_no_suspendida',[370 480 410 535],'+-'); l(s,'Fuerza_suspension/1','Fuerza_no_suspendida/1'); l(s,'Ft_in/1','Fuerza_no_suspendida/2'); g(s,'Masa_no_suspendida',[455 490 570 525],'1/P.mus'); l(s,'Fuerza_no_suspendida/1','Masa_no_suspendida/1'); tag(s,'Masa_no_suspendida/1','aus',[610 495 680 520]);
+% Integradores de x1, x2, x3, x4 (realimentacion por etiquetas locales).
+fr(s,'dx1','velrel',[520 35 590 60]); integ(s,'x1_deformacion',[640 30 700 65],'0'); l(s,'dx1/1','x1_deformacion/1'); tag(s,'x1_deformacion/1','x1',[750 35 820 60]);
+fr(s,'dx2','as',[520 105 590 130]); integ(s,'x2_vel_suspendida',[640 100 700 135],'0'); l(s,'dx2/1','x2_vel_suspendida/1'); tag(s,'x2_vel_suspendida/1','x2',[750 105 820 130]);
+fr(s,'x4_para_dx3','x4',[490 180 560 205]); fr(s,'w_para_dx3','w',[490 220 560 245]); sm(s,'dx3_rel_neumatico',[590 185 620 240],'+-'); l(s,'x4_para_dx3/1','dx3_rel_neumatico/1'); l(s,'w_para_dx3/1','dx3_rel_neumatico/2'); integ(s,'x3_deform_neumatico',[660 195 720 230],'0'); l(s,'dx3_rel_neumatico/1','x3_deform_neumatico/1'); tag(s,'x3_deform_neumatico/1','x3',[770 200 840 225]);
+fr(s,'dx4','aus',[520 300 590 325]); integ(s,'x4_vel_no_suspendida',[640 295 700 330],'0'); l(s,'dx4/1','x4_vel_no_suspendida/1'); tag(s,'x4_vel_no_suspendida/1','x4',[750 300 820 325]);
+% Salidas fisicas y=[x1,x2-x4]; q=[as,x1,-Ft,v].
+fr(s,'q_as','as',[905 35 975 60]); fr(s,'q_x1','x1',[905 85 975 110]); fr(s,'q_Ft','Ft',[905 135 975 160]); g(s,'Delta_Fz',[1010 130 1070 165],'-1'); l(s,'q_Ft/1','Delta_Fz/1'); fr(s,'q_v','v',[905 185 975 210]);
+mux(s,'q',[1120 30 1125 215],4); for j=1:4, z={'q_as','q_x1','Delta_Fz','q_v'}; l(s,[z{j} '/1'],sprintf('q/%d',j)); end
+po(s,'q_fisica',1,[1180 115 1210 129]); l(s,'q/1','q_fisica/1');
+fr(s,'y_x1','x1',[905 290 975 315]); fr(s,'y_velrel','velrel',[905 340 975 365]); mux(s,'y',[1120 285 1125 370],2); l(s,'y_x1/1','y/1'); l(s,'y_velrel/1','y/2'); po(s,'y_medida',2,[1180 320 1210 334]); l(s,'y/1','y_medida/1');
+end
+
+function controlador(s,aw)
+% xKdot=Ak*xK+Bk*y (+Law*e); v=Ck*xK+Dk*y.
+pi_(s,'y_medida',1,[30 65 60 79]);
+gm(s,'Bk_y',[140 45 245 85],'Kctrl.Bk'); l(s,'y_medida/1','Bk_y/1');
+gm(s,'Dk_y',[140 305 245 345],'Kctrl.Dk'); l(s,'y_medida/1','Dk_y/1');
+gm(s,'Ak_xK',[140 150 245 190],'Kctrl.Ak');
+if aw, signos='+++'; else, signos='++'; end
+sm(s,'dxK',[300 65 335 155],signos); l(s,'Bk_y/1','dxK/1'); l(s,'Ak_xK/1','dxK/2');
+if aw
+    pi_(s,'Error_vreal_menos_v',2,[30 225 60 239]); gm(s,'Law_error',[140 210 245 250],'Kctrl.Law'); l(s,'Error_vreal_menos_v/1','Law_error/1'); l(s,'Law_error/1','dxK/3');
+end
+integ(s,'Estados_controlador',[390 85 480 125],'zeros(Kctrl.n,1)'); l(s,'dxK/1','Estados_controlador/1'); l(s,'Estados_controlador/1','Ak_xK/1','xK');
+gm(s,'Ck_xK',[520 150 625 190],'Kctrl.Ck'); l(s,'Estados_controlador/1','Ck_xK/1');
+sm(s,'Fuerza_v',[675 165 710 325],'++'); l(s,'Ck_xK/1','Fuerza_v/1'); l(s,'Dk_y/1','Fuerza_v/2'); po(s,'v_solicitada',1,[765 238 795 252]); l(s,'Fuerza_v/1','v_solicitada/1');
+end
+
+function actuador(s,tipo)
+pi_(s,'v_solicitada',1,[25 30 55 44]); tag(s,'v_solicitada/1','v',[100 25 165 50]);
+pi_(s,'y_medida',2,[25 100 55 114]); dm(s,'Mediciones',[100 75 105 145],2); l(s,'y_medida/1','Mediciones/1');
+if strcmp(tipo,'ER')
+    g(s,'k1_zdef',[165 65 250 100],'P.k1'); g(s,'c1_velrel',[165 120 250 155],'P.c1'); l(s,'Mediciones/1','k1_zdef/1'); l(s,'Mediciones/2','c1_velrel/1');
+    sm(s,'Argumento',[295 75 325 145],'++'); l(s,'k1_zdef/1','Argumento/1'); l(s,'c1_velrel/1','Argumento/2');
+    b(s,'simulink/Math Operations/Trigonometric Function','tanh',[370 95 440 130],'Operator','tanh'); l(s,'Argumento/1','tanh/1');
+    g(s,'Capacidad_fc_rho',[485 95 575 130],'P.fc'); l(s,'tanh/1','Capacidad_fc_rho/1'); tag(s,'Capacidad_fc_rho/1','cap',[620 100 690 125]);
+    fr(s,'cap_1','cap',[30 200 100 225]); ct(s,'Cero_limite',[30 250 100 275],'0');
+    mm(s,'Fmin',[150 195 210 235],'min'); mm(s,'Fmax',[150 255 210 295],'max');
+    for x={'Fmin','Fmax'}, l(s,'cap_1/1',[x{1} '/1']); l(s,'Cero_limite/1',[x{1} '/2']); end
+else
+    term(s,'zdef_no_usada',[160 70 180 90]); l(s,'Mediciones/1','zdef_no_usada/1');
+    g(s,'v1_cmin',[165 105 270 140],'P.cmin-P.c'); g(s,'v2_cmax',[165 165 270 200],'P.cmax-P.c'); l(s,'Mediciones/2','v1_cmin/1'); l(s,'Mediciones/2','v2_cmax/1');
+    mm(s,'Fmin',[325 100 390 145],'min'); mm(s,'Fmax',[325 165 390 210],'max');
+    for x={'Fmin','Fmax'}, l(s,'v1_cmin/1',[x{1} '/1']); l(s,'v2_cmax/1',[x{1} '/2']); end
+end
+% Proyeccion vlim=min(Fmax,max(Fmin,v)).
+tag(s,'Fmin/1','lo',[420 240 490 265]); tag(s,'Fmax/1','hi',[420 300 490 325]);
+fr(s,'v_lim','v',[540 185 610 210]); fr(s,'lo_lim','lo',[540 235 610 260]);
+mm(s,'Max_inferior',[650 190 710 255],'max'); l(s,'v_lim/1','Max_inferior/1'); l(s,'lo_lim/1','Max_inferior/2');
+fr(s,'hi_lim','hi',[650 295 720 320]); mm(s,'Min_superior',[765 225 825 295],'min'); l(s,'Max_inferior/1','Min_superior/1'); l(s,'hi_lim/1','Min_superior/2'); tag(s,'Min_superior/1','vlim',[865 250 935 275]);
+if strcmp(tipo,'ER')
+    % PWM: division segura, exactamente cero cuando abs(cap)<=tolF.
+    fr(s,'cap_div','cap',[30 380 100 405]); b(s,'built-in/Abs','Abs_cap',[145 380 190 405]); l(s,'cap_div/1','Abs_cap/1');
+    ct(s,'Uno_seguro',[145 460 190 485],'1');
+    sw(s,'Denominador_seguro',[240 370 295 485]); l(s,'cap_div/1','Denominador_seguro/1'); l(s,'Abs_cap/1','Denominador_seguro/2'); l(s,'Uno_seguro/1','Denominador_seguro/3');
+    fr(s,'vlim_div','vlim',[240 320 310 345]); b(s,'built-in/Product','Division',[355 340 390 405],'Inputs','*/'); l(s,'vlim_div/1','Division/1'); l(s,'Denominador_seguro/1','Division/2');
+    ct(s,'PWM_cero',[355 490 400 515],'0'); sw(s,'PWM_si_capacidad',[450 355 505 515]); l(s,'Division/1','PWM_si_capacidad/1'); l(s,'Abs_cap/1','PWM_si_capacidad/2'); l(s,'PWM_cero/1','PWM_si_capacidad/3');
+    b(s,'simulink/Discontinuities/Saturation','PWM_0_1',[560 410 630 450],'LowerLimit','0','UpperLimit','1'); l(s,'PWM_si_capacidad/1','PWM_0_1/1'); tag(s,'PWM_0_1/1','u',[670 420 740 445]);
+    fr(s,'cap_producto','cap',[560 505 630 530]); b(s,'built-in/Product','fc_rho_u',[770 425 810 520],'Inputs','**'); l(s,'PWM_0_1/1','fc_rho_u/1'); l(s,'cap_producto/1','fc_rho_u/2');
+    b(s,'simulink/Continuous/Transfer Fcn','Dinamica_ER',[855 440 975 500],'Numerator','1','Denominator','[P.tau 1]'); l(s,'fc_rho_u/1','Dinamica_ER/1'); tag(s,'Dinamica_ER/1','real',[1015 455 1085 480]);
+else
+    fr(s,'vreal_directa','vlim',[550 390 620 415]); tag(s,'vreal_directa/1','real',[670 390 740 415]);
+    % No existe PWM fisico para la propuesta SAE. Canal de trazas = 0.
+    ct(s,'Sin_PWM',[550 460 620 485],'0'); tag(s,'Sin_PWM/1','u',[670 460 740 485]);
+end
+fr(s,'Fuerza_aplicada','real',[1120 70 1190 95]); po(s,'Fuerza_real',1,[1250 76 1280 90]); l(s,'Fuerza_aplicada/1','Fuerza_real/1');
+% Vector de registro [v, real, u, Fmin, Fmax].
+tags={'v','real','u','lo','hi'}; mux(s,'trazas',[1220 160 1225 350],5);
+for j=1:5, nam=sprintf('traza_%d',j); fr(s,nam,tags{j},[1120 150+40*j 1190 175+40*j]); l(s,[nam '/1'],sprintf('trazas/%d',j)); end
+po(s,'Trazas',2,[1290 248 1320 262]); l(s,'trazas/1','Trazas/1');
+end
+
+function instrumentos(s)
+for j=1:3
+    nam=sprintf('q_%d',j); pi_(s,nam,j,[25 40+100*j 55 54+100*j]);
+    dm(s,sprintf('D%d',j),[95 25+100*j 100 100+100*j],4); l(s,[nam '/1'],sprintf('D%d/1',j));
+    term(s,sprintf('F%d',j),[145 85+100*j 165 105+100*j]); l(s,sprintf('D%d/4',j),sprintf('F%d/1',j));
+end
+names={'Aceleracion','Recorrido_mm','Delta_Fz'};
+for i=1:3
+    mux(s,['M_' names{i}],[300 50+120*i 305 125+120*i],3);
+    for j=1:3, l(s,sprintf('D%d/%d',j,i),sprintf('M_%s/%d',names{i},j)); end
+    b(s,'simulink/Sinks/Scope',names{i},[510 65+120*i 570 115+120*i]);
+    if i==2
+        g(s,'m_a_mm',[370 65+120*i 440 100+120*i],'1000');
+        l(s,['M_' names{i} '/1'],'m_a_mm/1'); l(s,'m_a_mm/1',[names{i} '/1']);
+    else
+        l(s,['M_' names{i} '/1'],[names{i} '/1']);
+    end
+    if i==3
+        b(s,'simulink/Math Operations/Bias','Carga_estatica',[370 455 440 485],'Bias','P.Fz0');
+        b(s,'simulink/Sinks/Scope','Carga_vertical_total_N',[510 455 570 490]);
+        l(s,['M_' names{i} '/1'],'Carga_estatica/1'); l(s,'Carga_estatica/1','Carga_vertical_total_N/1');
+    end
+end
+pi_(s,'Fuerza_y_PWM',4,[25 560 55 574]); b(s,'simulink/Sinks/Scope','Fuerzas_PWM_limites',[510 555 570 605]); l(s,'Fuerza_y_PWM/1','Fuerzas_PWM_limites/1');
+end
+
+%% ===================== BLOQUES AUXILIARES =====================
+function b(s,lib,n,pos,varargin), add_block(lib,[s '/' n],'Position',pos,varargin{:}); end
+function sub(s,n,pos)
+b(s,'built-in/SubSystem',n,pos);
+% Un subsistema recien creado puede contener In1/Out1 por defecto.
+Simulink.SubSystem.deleteContents(get_param([s '/' n],'Handle'));
+end
+function pi_(s,n,k,pos), b(s,'built-in/Inport',n,pos,'Port',num2str(k)); end
+function po(s,n,k,pos), b(s,'built-in/Outport',n,pos,'Port',num2str(k)); end
+function g(s,n,pos,k), b(s,'built-in/Gain',n,pos,'Gain',k); end
+function gm(s,n,pos,k), b(s,'built-in/Gain',n,pos,'Gain',k,'Multiplication','Matrix(K*u) (u vector)'); end
+function sm(s,n,pos,signos), b(s,'built-in/Sum',n,pos,'Inputs',signos,'IconShape','rectangular'); end
+function integ(s,n,pos,ic), b(s,'built-in/Integrator',n,pos,'InitialCondition',ic); end
+function mux(s,n,pos,k), b(s,'built-in/Mux',n,pos,'Inputs',num2str(k)); end
+function dm(s,n,pos,k), b(s,'built-in/Demux',n,pos,'Outputs',num2str(k)); end
+function ct(s,n,pos,val), b(s,'built-in/Constant',n,pos,'Value',val); end
+function term(s,n,pos), b(s,'built-in/Terminator',n,pos); end
+function mm(s,n,pos,op), b(s,'simulink/Math Operations/MinMax',n,pos,'Function',op,'Inputs','2'); end
+function sw(s,n,pos), b(s,'simulink/Signal Routing/Switch',n,pos,'Criteria','u2 > Threshold','Threshold','P.tolF'); end
+function tag(s,src,t,pos)
+b(s,'built-in/Goto',['G_' t],pos,'GotoTag',t,'TagVisibility','local'); l(s,src,['G_' t '/1']);
+end
+function fr(s,n,t,pos), b(s,'built-in/From',n,pos,'GotoTag',t); end
+function l(s,src,dst,varargin)
+h=add_line(s,src,dst,'autorouting','on');
+if nargin==4, try, set_param(h,'Name',varargin{1}); catch, end, end
+end
+
+%% ===================== EJECUCION Y METRICAS =====================
+function p=solucion(modo,dt,f,Tf)
+if strcmp(modo,'rk4')
+    p={'SolverType','Fixed-step','Solver','ode4','FixedStep',num2str(dt,17)};
+else
+    switch modo
+        case 'er_ref', mx=5*dt; rt='1e-9'; at='1e-11';
+        case 'sae_pre', mx=1/(60*f); rt='1e-7'; at='1e-9';
+        otherwise, mx=1/(120*f); rt='1e-9'; at='1e-11';
+    end
+    p={'SolverType','Variable-step','Solver','ode15s','MaxStep',num2str(mx,17), ...
+        'RelTol',rt,'AbsTol',at,'OutputOption','AdditionalOutputTimes','OutputTimes',sprintf('0:%.17g:%.17g',dt,Tf)};
+end
+end
+function T=ensayo(m,p,c,f,Ar,Tf,dt,modo)
+in=Simulink.SimulationInput(m);
+vars={'P',p;'Kctrl',c;'f',f;'Ar',Ar;'Tf',Tf;'dt',dt};
+for j=1:size(vars,1), in=in.setVariable(vars{j,1},vars{j,2},'Workspace',m); end
+par=solucion(modo,dt,f,Tf); in=in.setModelParameter(par{:});
+in=in.setModelParameter('StopTime',num2str(Tf,17));
+r=sim(in); ds=r.yout;
+T.t=(0:round(Tf/dt))'*dt;
+T.qp=extraer(ds,1,T.t,4); T.qi=extraer(ds,2,T.t,4); T.qs=extraer(ds,3,T.t,4);
+T.i=extraer(ds,4,T.t,3); T.sa=extraer(ds,5,T.t,5);
+end
+function x=extraer(ds,j,t,n)
+v=ds.getElement(j).Values;
+assert(isa(v,'timeseries'),'Se esperaba registro de salida tipo timeseries.');
+[tv,ix]=unique(v.Time(:),'last');
+x0=v.Data;
+if size(x0,1)==numel(v.Time), x0=reshape(x0,numel(v.Time),[]);
+else, x0=reshape(x0,[],numel(v.Time))'; end
+assert(size(x0,2)==n,'Dimension inesperada en puerto %d.',j);
+assert(tv(1)<=t(1)+1e-9 && tv(end)>=t(end)-1e-8,'Simulacion incompleta.');
+if numel(tv)==numel(t) && max(abs(tv-t))<1e-9
+    x=x0(ix,:);
+else
+    x=interp1(tv,x0(ix,:),min(max(t,tv(1)),tv(end)),'linear');
+end
+assert(all(isfinite(x(:))),'Salida no finita.');
+end
+function [A,D,Tplot]=barrido(m,p,c,freq,Ar,Tf,dt,modo,fplot)
+N=numel(freq); A=nan(N,3); B=nan(N,3); F=nan(N,3); R=nan(N,3); H=nan(N,1); Tplot=[];
+for i=1:N
+    fprintf('%s: %.2f Hz (%s)\n',m,freq(i),modo);
+    T=ensayo(m,p,c,freq(i),Ar,Tf,dt,modo);
+    q={T.qp,T.qi,T.qs}; n=round(10/dt); ix=(numel(T.t)-n):(numel(T.t)-1);
+    for j=1:3
+        A(i,j)=sqrt(mean(q{j}(ix,1).^2)); B(i,j)=1000*max(abs(q{j}(:,2)));
+        R(i,j)=sqrt(mean(q{j}(ix,3).^2)); F(i,j)=min(p.Fz0+q{j}(:,3));
+    end
+    H(i)=100*mean(T.sa(ix,1)<T.sa(ix,4)-1e-6 | T.sa(ix,1)>T.sa(ix,5)+1e-6);
+    if freq(i)==fplot, Tplot=T; end
+end
+D=table(freq(:),A(:,1),A(:,2),A(:,3),100*(1-A(:,2)./A(:,1)),100*(1-A(:,3)./A(:,1)), ...
+    B(:,1),B(:,2),B(:,3),R(:,1),R(:,2),R(:,3),F(:,1),F(:,2),F(:,3),H, ...
+    'VariableNames',{'Hz','RMS_pasiva','RMS_ideal','RMS_semiactiva','Mejora_ideal_pct','Mejora_SA_pct', ...
+    'Rec_pas_mm','Rec_ideal_mm','Rec_SA_mm','Carga_pas_RMS','Carga_ideal_RMS','Carga_SA_RMS', ...
+    'Fzmin_pas','Fzmin_ideal','Fzmin_SA','Fuera_intervalo_pct'});
+end
+function reportar(f,A,R,nombre,out)
+assert(isequal(size(A),size(R)),'Dimensiones de referencia incompatibles.');
+e=100*abs(A-R)./max(abs(R),eps);
+T=table(f(:),A,R,e,'VariableNames',{'Hz','RMS_Simulink','RMS_MATLAB_original','Error_relativo_pct'});
+disp(T); writetable(T,fullfile(out,['comparacion_' nombre '.csv']));
+fprintf('%s: error RMS maximo %.8g %%\n',nombre,max(e(:)));
+if any(e(:)>0.1), warning('%s: revisar; diferencia RMS superior a 0.1 %%.',nombre); end
+end
+
+%% ===================== GRAFICAS =====================
+function graf_er(T,dir,nombre)
+ix=T.t>=T.t(end)-2; t=T.t(ix); q={T.qp,T.qi,T.qs};
+fig=figure('Color','w','Position',[100 50 1100 850]); tiledlayout(5,1,'TileSpacing','compact','Padding','compact');
+ys={'a_s [m/s^2]','Recorrido [mm]','\Delta F_z [N]'}; escala=[1 1000 1];
+for j=1:3
+    nexttile; hold on; for k=1:3, colores={'k','b','r'}; plot(t,escala(j)*q{k}(ix,j),colores{k},'LineWidth',1.2); end
+    grid on; ylabel(ys{j}); if j==1, title('Validacion semiactiva ER - 2 Hz'); legend('Pasiva','H infinito ideal','H infinito + ER','Location','best'); end
+end
+nexttile; plot(t,T.sa(ix,1),'b',t,T.sa(ix,2),'r','LineWidth',1.2); grid on; ylabel('Fuerza [N]'); legend('Solicitada v','Efectiva ER','Location','best');
+nexttile; plot(t,100*T.sa(ix,3),'Color',[0 .5 0],'LineWidth',1.2); grid on; ylim([-5 105]); ylabel('PWM [%]'); xlabel('Tiempo [s]');
+exportgraphics(fig,fullfile(dir,nombre),'Resolution',300);
+end
+function graf_lineal(T,p,dir)
+ix=T.t>=T.t(end)-2; t=T.t(ix); fig=figure('Color','w','Position',[100 50 1050 800]); tiledlayout(4,1,'TileSpacing','compact','Padding','compact');
+ys={'a_s [m/s^2]','Recorrido [mm]','\Delta F_z [N]'}; escala=[1 1000 1];
+for j=1:3
+    nexttile; plot(t,escala(j)*T.qp(ix,j),'k',t,escala(j)*T.qi(ix,j),'b','LineWidth',1.2); grid on; ylabel(ys{j});
+    if j==1, title('Comparacion temporal - 2 Hz'); legend('Pasiva','H infinito ideal','Location','best'); end
+end
+cap=p.fc*tanh(p.k1*T.i(ix,2)+p.c1*T.i(ix,3));
+nexttile; plot(t,T.i(ix,1),'b',t,min(0,cap),'r--',t,max(0,cap),'r--','LineWidth',1.2); grid on; ylabel('Fuerza [N]'); xlabel('Tiempo [s]'); legend('Fuerza ideal','Limite inferior','Limite superior','Location','best');
+exportgraphics(fig,fullfile(dir,'comparacion_temporal_2Hz.png'),'Resolution',300);
+end
+function graf_sae(T,p,dir)
+ix=T.t>=T.t(end)-1; t=T.t(ix); fig=figure('Color','w','Position',[100 100 1400 800]); tiledlayout(2,2,'TileSpacing','compact','Padding','compact');
+q={T.qp,T.qi,T.qs}; ys={'Aceleracion (m/s^2)','Deformacion (mm)','Carga vertical (N)'}; escala=[1 1000 1]; tit={'Aceleracion de la masa suspendida','Recorrido de suspension','Contacto del neumatico'};
+for j=1:3
+    nexttile; hold on; for k=1:3, co={'k','b','r--'}; v=escala(j)*q{k}(ix,j); if j==3, v=v+p.Fz0; end; plot(t,v,co{k},'LineWidth',1.4); end
+    grid on; xlabel('Tiempo (s)'); ylabel(ys{j}); title(tit{j}); if j==1, legend('Pasiva','H infinito ideal','H infinito semiactiva AW','Location','best'); end
+end
+nexttile; plot(t,T.sa(ix,1),'b',t,T.sa(ix,2),'r--',t,T.sa(ix,4),':k',t,T.sa(ix,5),':','LineWidth',1.2); grid on; xlabel('Tiempo (s)'); ylabel('Fuerza adicional (N)'); title('Restricciones semiactivas con anti-windup'); legend('Solicitada','Realizable','Limite inferior','Limite superior','Location','best');
+sgtitle('Evaluacion temporal Formula SAE con anti-windup - 6 Hz'); exportgraphics(fig,fullfile(dir,'validacion_sae_6Hz_aw.png'),'Resolution',300);
+end
+function barras(f,A,ley,tit,dir,nombre)
+h=figure('Color','w'); bar(f,A); grid on; xlabel('Frecuencia [Hz]'); ylabel('Aceleracion RMS [m/s^2]'); title(tit); legend(ley,'Location','best'); exportgraphics(h,fullfile(dir,nombre),'Resolution',300);
+end
+function [Ap,Acl,G]=matrices(p,c)
+a2=[-p.k/p.ms -p.c/p.ms 0 p.c/p.ms];
+a4=[p.k/p.mus p.c/p.mus -p.kt/p.mus -p.c/p.mus];
+Ap=[0 1 0 -1; a2; 0 0 0 1; a4]; B=[0;-1/p.ms;0;1/p.mus]; E=[0;0;-1;0]; Y=[1 0 0 0;0 1 0 -1]; Q=[a2;1 0 0 0;0 0 -p.kt 0;0 0 0 0]; D=[-1/p.ms;0;0;1];
+Acl=[Ap+B*c.Dk*Y B*c.Ck;c.Bk*Y c.Ak];
+G.pas=ss(Ap,E*c.wref,c.W*Q,zeros(4,1));
+G.cl=ss(Acl,[E*c.wref;zeros(c.n,1)],c.W*[Q+D*c.Dk*Y D*c.Ck],zeros(4,1));
+end
+function frecuencia(p,c,dir,nombre)
+[~,Acl,G]=matrices(p,c); assert(all(real(eig(Acl))<0),'Lazo ideal inestable.');
+[gp,wp]=hinfnorm(G.pas,1e-6); [gc,wc]=hinfnorm(G.cl,1e-6);
+if strcmp(nombre,'comparacion_hinf_sae.png'), fbase=logspace(-2,3,10000); else, fbase=logspace(-1,2,2000); end
+f=unique([fbase wp/(2*pi) wc/(2*pi)]); f=f(isfinite(f)&f>0);
+a=squeeze(sqrt(sum(abs(freqresp(G.pas,2*pi*f)).^2,1))); b_=squeeze(sqrt(sum(abs(freqresp(G.cl,2*pi*f)).^2,1)));
+h=figure('Color','w'); semilogx(f,a,'k',f,b_,'b','LineWidth',1.5); hold on; yline(gp,'k--','HandleVisibility','off'); yline(gc,'b--','HandleVisibility','off'); grid on; xlabel('Frecuencia [Hz]'); ylabel('Ganancia singular ponderada'); legend('Pasiva','H infinito ideal','Location','best'); title('Comparacion de la norma H infinito'); exportgraphics(h,fullfile(dir,nombre),'Resolution',300);
+fprintf('%s: gamma pasiva %.8f, ideal %.8f\n',nombre,gp,gc);
+end
+function polos(p,dir,nombre,tit)
+h=figure('Color','w'); plot(real(p),imag(p),'bx','MarkerSize',10,'LineWidth',2); grid on; xline(0,'k--'); xlabel('Parte real [1/s]'); ylabel('Parte imaginaria [rad/s]'); title(tit); exportgraphics(h,fullfile(dir,nombre),'Resolution',300);
+end
+
+%% ===================== BARRIDOS COMPLEMENTARIOS =====================
+function ajuste_inove(m,p,c0,R,fi,L,A0,figs,out)
+% Reevalua solo los candidatos que completaron el estudio original.
+% Los casos no concluyentes no se convierten en cero ni se declaran validos.
+N=numel(R.Controladores); v=nan(N,1); ref=R.Resumen.MejoraMedia_ER_pct;
+for i=1:N
+    if ~isfinite(ref(i)) || isempty(R.Controladores{i}) || isempty(R.ResultadosCaso{i}), continue; end
+    try
+        K=R.Controladores{i}; c=control(K,K.W,c0.wref,[]);
+        [A,~,~]=barrido(m,p,c,fi,L.Ar,L.Tf,L.dt,'rk4',-1); v(i)=mean(100*(1-A(:,3)./A(:,1)));
+    catch ME, warning('INOVE caso %d no concluido: %s',i,ME.message); end
+end
+h=figure('Color','w'); bar(1:N,v); hold on; yline(R.C.mejora_media_min,'r--','Objetivo'); yline(mean(100*(1-A0(:,3)./A0(:,1))),'k--','Inicial'); grid on; xticks(1:N); xlabel('Caso de ponderaciones'); ylabel('Mejora media RMS con ER [%]'); title('Ajuste de ponderaciones INOVE');
+for i=1:N, if ~isfinite(v(i)), text(i,0,'N/C','Rotation',90,'HorizontalAlignment','left'); end, end
+exportgraphics(h,fullfile(figs,'ajuste_ponderaciones_er.png'),'Resolution',300);
+writetable(table((1:N)',v,ref,'VariableNames',{'Caso','Mejora_Simulink_pct','Mejora_original_pct'}),fullfile(out,'ajuste_INOVE_Simulink.csv'));
+end
+function ajuste_sae(m,p,c0,R,fs,AW,A0,figs,out)
+N=numel(R.controladores); v=nan(N,1); ref=R.T_ajuste.MejoraMedia_pct;
+for i=1:N
+    if ~isfinite(ref(i)) || isempty(R.controladores{i}), continue; end
+    try
+        K=R.controladores{i}; c=control(K,K.W,c0.wref,K.Law);
+        if R.verificado(i), dt=AW.dt2; modo='sae_ref'; else, dt=AW.dt1; modo='sae_pre'; end
+        [A,~,~]=barrido(m,p,c,fs,AW.Ar,AW.Tf,dt,modo,-1); v(i)=mean(100*(1-A(:,3)./A(:,1)));
+    catch ME, warning('SAE caso %d no concluido: %s',i,ME.message); end
+end
+h=figure('Color','w','Position',[100 100 1200 650]); hold on; bar(0,mean(100*(1-A0(:,3)./A0(:,1))),'FaceColor',[.45 .45 .45]);
+for i=1:N
+    if ~isfinite(v(i)), text(i,0,'N/C','HorizontalAlignment','center','VerticalAlignment','bottom'); continue; end
+    if R.admisible(i), col=[.15 .5 .25]; else, col=[.75 .3 .2]; end
+    bar(i,v(i),'FaceColor',col); text(i,v(i),sprintf('%.6g',v(i)),'HorizontalAlignment','center','VerticalAlignment','top');
+end
+% Colores de admisibilidad corresponden a la clasificacion original (MAT).
+ha=plot(nan,nan,'s','MarkerFaceColor',[.15 .5 .25],'MarkerEdgeColor','none'); hb=plot(nan,nan,'s','MarkerFaceColor',[.75 .3 .2],'MarkerEdgeColor','none'); legend([ha hb],{'Admisible en estudio original','No supera evaluacion original'},'Location','best');
+yline(0,'k-','HandleVisibility','off'); grid on; xticks(0:N); xticklabels([{'Original AW'} arrayfun(@(k)sprintf('Caso %d',k),1:N,'UniformOutput',false)]); ylabel('Reduccion media RMS [%]'); title('Ajuste Formula SAE - Simulink'); exportgraphics(h,fullfile(figs,'ajuste_ponderaciones_sae.png'),'Resolution',300);
+writetable(table((1:N)',v,ref,R.admisible(:),'VariableNames',{'Caso','Mejora_Simulink_pct','Mejora_original_pct','Admisible_original'}),fullfile(out,'ajuste_SAE_Simulink.csv'));
+end
+function robustez(m,p,c,freq,Ar,Tf,dt,modo,figs,out,nombre)
+f=[.8 1 1.2]; G=nan(3); I=G; SA=G;
+for i=1:3
+    for j=1:3
+        q=p; q.ms=p.ms*f(i); q.mus=p.mus*f(j); q.Fz0=(q.ms+q.mus)*q.g;
+        try
+            [~,Acl,sys]=matrices(q,c); if any(real(eig(Acl))>=0), continue; end
+            G(i,j)=hinfnorm(sys.cl,1e-6);
+            [A,~,~]=barrido(m,q,c,freq,Ar,Tf,dt,modo,-1);
+            I(i,j)=mean(100*(1-A(:,2)./A(:,1))); SA(i,j)=mean(100*(1-A(:,3)./A(:,1)));
+        catch ME, warning('Robustez %s (%d,%d): %s',nombre,i,j,ME.message); end
+    end
+end
+if strcmp(nombre,'INOVE')
+    h=figure('Color','w','Position',[100 100 750 600]); mapa(SA,p,f,'Reduccion media RMS ER [%]','%.2f');
+    arch='robustez_masas_inove.png';
+else
+    h=figure('Color','w','Position',[100 100 1400 450]); tiledlayout(1,3,'TileSpacing','compact','Padding','compact');
+    nexttile; mapa(G,p,f,'Norma H infinito ideal','%.4f'); nexttile; mapa(I,p,f,'Mejora media ideal [%]','%.2f'); nexttile; mapa(SA,p,f,'Mejora media semiactiva [%]','%.2f'); sgtitle('Sensibilidad parametrica - Formula SAE'); arch='robustez_masas_sae.png';
+end
+exportgraphics(h,fullfile(figs,arch),'Resolution',300); save(fullfile(out,['robustez_' nombre '_Simulink.mat']),'G','I','SA','f');
+end
+function mapa(M,p,f,tit,fmt)
+h=imagesc(M); set(h,'AlphaData',isfinite(M)); set(gca,'YDir','normal','Color',[.85 .85 .85]); colorbar; axis equal tight; xticks(1:3); yticks(1:3); xticklabels(compose('%.3f',p.mus*f)); yticklabels(compose('%.3f',p.ms*f)); xlabel('Masa no suspendida [kg]'); ylabel('Masa suspendida [kg]'); title(tit);
+for i=1:3, for j=1:3, if isfinite(M(i,j)), t=sprintf(fmt,M(i,j)); else, t='N/C'; end; text(j,i,t,'HorizontalAlignment','center','FontWeight','bold'); end, end
+end
